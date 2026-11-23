@@ -63,6 +63,17 @@ dsh plugin --profile web remove dsh-usage-stats
 
 ## ✅ 已修复
 
+### 界面显示异常
+
+`0.1.20` 修复了 Windows 标题栏附近的按钮裁剪和文字重叠，以及每日趋势图的提示框截断和悬停虚影。
+
+### Harness 0.2 兼容性与统计修复
+
+- 更新依赖版本范围和会话历史接口，修复插件在 Harness 0.2 上启动时被跳过的问题。[#11](https://github.com/lanlandeli/dsh-usage-stats/issues/11)
+- 回放会话历史，补齐恢复会话期间遗漏的调用，并修复旧索引中的缺失记录。[#9](https://github.com/lanlandeli/dsh-usage-stats/issues/9)
+- 模型用量可展开查看所有提供商和模型的组合，趋势图也计入其用量。[#8](https://github.com/lanlandeli/dsh-usage-stats/issues/8)
+- 修复调用明细的翻页问题。[#6](https://github.com/lanlandeli/dsh-usage-stats/issues/6)
+
 ### 官方模块重复安装风险
 
 `0.1.16` 将插件使用的 DeepSeek Harness 官方模块统一声明为对等依赖，避免 Profile 内出现插件私有副本及模块身份分裂。发布检查会阻止官方模块再次进入普通依赖。
@@ -95,7 +106,7 @@ config:
 
 ## 🧩 兼容性
 
-目前已在 DeepSeek Harness `0.1.0-rc.6`、Node.js `22.19+` 和 `24+` 上测试，可用于官方 Web UI，以及加载该 Web UI 的桌面封装。
+以 DeepSeek Harness `0.2.2-rc.5` 为兼容基准，已在官方 Web UI 和 Windows 桌面端验证。`0.2.1-rc.2` 已验证 Web Profile 的安装、启动和统计 API。使用 CLI 运行 Harness `0.2.2-rc.5` 时需要 Node.js `24.9.0` 或更新版本。
 
 Harness 仍在持续更新。本文仅声明经过实际测试的运行环境；其他版本可能可以正常运行，但不在当前验证范围内。详细信息见 [兼容性说明](./docs/COMPATIBILITY.md)。
 
@@ -118,6 +129,9 @@ Harness 仍在持续更新。本文仅声明经过实际测试的运行环境；
 - 感谢 [@yzke](https://github.com/yzke) 在 [#2](https://github.com/lanlandeli/dsh-usage-stats/pull/2) 中提出并实现中英文界面适配方案。
 - 感谢 [@ogj130](https://github.com/ogj130) 在 [#3](https://github.com/lanlandeli/dsh-usage-stats/pull/3) 中贡献调用明细功能的初始实现。
 - 感谢 [@zhu637882-stack](https://github.com/zhu637882-stack) 在 [#4](https://github.com/lanlandeli/dsh-usage-stats/issues/4) 中报告官方模块重复安装风险。
+- 感谢 [@wuyudeyu](https://github.com/wuyudeyu) 反馈调用明细翻页问题。[#6](https://github.com/lanlandeli/dsh-usage-stats/issues/6)
+- 感谢 [@z1178584203-max](https://github.com/z1178584203-max) 报告模型用量截断和恢复会话后漏统计的问题，并提供对账细节。[#8](https://github.com/lanlandeli/dsh-usage-stats/issues/8) · [#9](https://github.com/lanlandeli/dsh-usage-stats/issues/9)
+- 感谢 [@YANLE790510](https://github.com/YANLE790510) 报告 Harness 0.2 启动时跳过插件的问题。[#11](https://github.com/lanlandeli/dsh-usage-stats/issues/11)
 
 ## 📜 许可证
 

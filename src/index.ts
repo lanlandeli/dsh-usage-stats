@@ -99,6 +99,7 @@ class UsageIndex {
   private ready = false
   private readonly cachePath: string
   private writeTimer: ReturnType<typeof setTimeout> | undefined
+  private writing = Promise.resolve()
   private disposed = false
   private loading: Promise<void> | undefined
 
@@ -116,25 +117,28 @@ class UsageIndex {
     this.ctx.effect(() => () => { void this.dispose() }, 'usage-stats: local index lifecycle')
     this.loading = this.initialize().catch((error: unknown) => {
       this.ctx.logger.warn(error instanceof Error ? error : new Error(String(error)))
+    }).finally(() => {
+      this.ready = true
     })
   }
 
   private async initialize(): Promise<void> {
     const cacheNeedsRewrite = await this.loadCache()
     const records = await this.ctx.sessionQuery.listSessions()
-    const missing = records.filter(record => !this.sessions.has(String(record.header.id)))
     let cursor = 0
     const worker = async (): Promise<void> => {
       while (!this.disposed) {
-        const record = missing[cursor]
+        const record = records[cursor]
         cursor += 1
         if (record === undefined) return
         try {
           const snapshot = await this.ctx.sessionQuery.readSession(record.header.id)
-          const incoming = summarizeSession(snapshot.session, snapshot.events)
+          const incoming = summarizeSession(snapshot.session, snapshot.events, Date.now(), undefined, snapshot.inheritedEventCount)
           const current = this.sessions.get(incoming.id)
-          if (current === undefined || current.lastSeq < incoming.lastSeq) {
+          // Equal sequence numbers can hide holes in caches written by older versions.
+          if (!this.collectors.has(incoming.id) || current === undefined || current.lastSeq < incoming.lastSeq) {
             this.sessions.set(incoming.id, incoming)
+            this.collectors.delete(incoming.id)
             this.callsCache = undefined
           }
         } catch (error) {
@@ -143,28 +147,26 @@ class UsageIndex {
         await new Promise<void>(resolve => setImmediate(resolve))
       }
     }
-    await Promise.all(Array.from({ length: Math.min(this.config.indexConcurrency, Math.max(1, missing.length)) }, worker))
+    await Promise.all(Array.from({ length: Math.min(this.config.indexConcurrency, records.length) }, worker))
     if (cacheNeedsRewrite) await this.persist()
-    else if (missing.length > 0) this.scheduleWrite()
-    this.ready = true
+    else if (records.length > 0) this.scheduleWrite()
   }
 
   private acceptLive(session: Session, event: SessionEvent): void {
     const id = String(session.id)
-    let summary = this.sessions.get(id)
-    if (summary === undefined) {
-      summary = summarizeSession(session.header, [])
-      this.sessions.set(id, summary)
-    }
-    let state = this.collectors.get(id)
-    if (state === undefined) {
-      state = newCollectState()
+    const summary = this.sessions.get(id)
+    const collector = this.collectors.get(id)
+    const now = Date.now()
+    if (summary === undefined || collector === undefined || event.seq > summary.lastSeq + 1) {
+      // Seeds and the resume marker may enter the log without a live event.
+      const state = newCollectState()
+      const legacySession: Session & { events?: readonly SessionEvent[] } = session
+      const events = session.snapshotEvents?.() ?? legacySession.events ?? [event]
+      this.sessions.set(id, summarizeSession(session.header, events, now, state, session.inheritedEventCount))
       this.collectors.set(id, state)
-    }
-    if (appendActivity(summary, event, Date.now(), state)) {
-      this.callsCache = undefined
-      this.scheduleWrite()
-    }
+    } else if (!appendActivity(summary, event, now, collector)) return
+    this.callsCache = undefined
+    this.scheduleWrite()
   }
 
   /** Returns true when an existing cache must be replaced after reindexing. */
@@ -173,8 +175,9 @@ class UsageIndex {
       const parsed: unknown = JSON.parse(await readFile(this.cachePath, 'utf8'))
       if (!isCache(parsed)) return true
       for (const session of parsed.sessions) {
-        if (typeof session.id === 'string' && Array.isArray(session.activities)) this.sessions.set(session.id, session)
+        if (typeof session.id === 'string' && Array.isArray(session.activities) && !this.sessions.has(session.id)) this.sessions.set(session.id, session)
       }
+      this.callsCache = undefined
       return false
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
@@ -194,12 +197,16 @@ class UsageIndex {
     this.writeTimer.unref?.()
   }
 
-  private async persist(): Promise<void> {
-    const data: IndexCache = { schema: 4, sessions: [...this.sessions.values()] }
-    const temporary = `${this.cachePath}.${process.pid}.tmp`
-    await mkdir(dirname(this.cachePath), { recursive: true })
-    await writeFile(temporary, JSON.stringify(data), { encoding: 'utf8', mode: 0o600 })
-    await rename(temporary, this.cachePath)
+  private persist(): Promise<void> {
+    const write = this.writing.then(async () => {
+      const data: IndexCache = { schema: 4, sessions: [...this.sessions.values()] }
+      const temporary = `${this.cachePath}.${process.pid}.tmp`
+      await mkdir(dirname(this.cachePath), { recursive: true })
+      await writeFile(temporary, JSON.stringify(data), { encoding: 'utf8', mode: 0o600 })
+      await rename(temporary, this.cachePath)
+    })
+    this.writing = write.catch(() => {})
+    return write
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -240,6 +247,7 @@ class UsageIndex {
       }
       const query = parseQuery(req)
       const snapshot = aggregateStats(this.sessions.values(), query)
+      snapshot.index.ready = this.ready
       if (path === `${this.config.apiPath}/export.csv`) {
         const csv = exportCsv(snapshot)
         res.writeHead(200, {

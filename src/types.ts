@@ -122,5 +122,5 @@ export interface StatsSnapshot {
   days: DayStats[]
   models: ModelStats[]
   workspaces: { path: string; sessions: number }[]
-  index: { sessions: number; lastUpdatedAt: number | null }
+  index: { sessions: number; lastUpdatedAt: number | null; ready?: boolean }
 }

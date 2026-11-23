@@ -71,14 +71,13 @@ export function activityFromEvent(event: SessionEvent, state: CollectState = new
   return activity
 }
 
-export function summarizeSession(header: SessionHeader, events: readonly SessionEvent[], indexedAt = Date.now()): SessionSummary {
+export function summarizeSession(header: SessionHeader, events: readonly SessionEvent[], indexedAt = Date.now(), state = newCollectState(), inheritedEventCount?: number): SessionSummary {
   // A forked child stores the parent's copied prefix in its own log. The
-  // durable fork boundary is header.seedLength; lifecycle markers such as
-  // session/end-seed may be appended again whenever the child is resumed and
-  // therefore cannot identify the child's original ownership boundary.
-  const firstOwnSeq = header.parentSession !== undefined ? (header.seedLength ?? 0) : 0
+  // The query and live session supply the boundary in 0.2.2. Older versions
+  // put it in the header. Other end-seed markers only indicate a resume.
+  const legacyHeader: SessionHeader & { seedLength?: number } = header
+  const firstOwnSeq = inheritedEventCount ?? (header.parentSession !== undefined ? legacyHeader.seedLength ?? 0 : 0)
   const activities: ActivityRecord[] = []
-  const state = newCollectState()
   for (const event of events) {
     if (event.seq < firstOwnSeq) continue
     const activity = activityFromEvent(event, state)

@@ -1,7 +1,13 @@
-import { describe, expect, it } from 'vitest'
-import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
+import { describe, expect, it, vi } from 'vitest'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Session, SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
+import { readFile } from 'node:fs/promises'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { activityFromEvent, aggregateCalls, aggregateStats, appendActivity, newCollectState, summarizeSession } from '../src/core.js'
+import { apply } from '../src/index.js'
 import type { SessionSummary } from '../src/types.js'
+
+vi.mock('node:fs/promises', { spy: true })
 
 const header = {
   version: 0,
@@ -38,6 +44,55 @@ function assistant(seq: number, time: string): SessionEvent {
 function marker(type: 'session/end-seed' | 'subagent/descriptor', seq: number): SessionEvent {
   return { type, seq, time: Date.parse(`2026-08-01T01:00:${String(seq).padStart(2, '0')}Z`), data: {} } as unknown as SessionEvent
 }
+
+it('repairs an equal-sequence cache and fills gaps when a session resumes', async () => {
+  const time = '2026-08-01T01:00:00Z'
+  const history = [assistant(0, time), marker('session/end-seed', 1), assistant(2, time)]
+  const damaged = summarizeSession(header, [history[2]!])
+  const read = vi.mocked(readFile).mockResolvedValueOnce(JSON.stringify({ schema: 4, sessions: [damaged] }))
+  const hooks: {
+    live?: (session: Session, event: SessionEvent) => void
+    route?: (req: IncomingMessage, res: ServerResponse) => Promise<void>
+  } = {}
+  const warn = vi.fn()
+  apply({
+    on: (_: string, listener: NonNullable<typeof hooks.live>) => { hooks.live = listener },
+    effect: (install: () => unknown) => { install() },
+    logger: { warn },
+    webServer: { register: ({ handler }: { handler: NonNullable<typeof hooks.route> }) => { hooks.route = handler } },
+    sessionQuery: {
+      listSessions: async () => [{ header }],
+      readSession: async () => ({ session: header, events: history, inheritedEventCount: 0 }),
+    },
+  } as unknown as Context, { cachePath: 'mock-usage-cache.json', cacheWriteDelayMs: 60_000 })
+
+  const getCalls = async (): Promise<{ indexReady: boolean; items: { seq: number }[] }> => {
+    const end = vi.fn()
+    await hooks.route!(
+      { method: 'GET', url: '/usage-stats/v1/calls?from=2026-08-01&to=2026-08-01' } as IncomingMessage,
+      { writeHead: vi.fn(), end } as unknown as ServerResponse,
+    )
+    return JSON.parse(end.mock.calls[0]![0])
+  }
+
+  try {
+    await vi.waitFor(async () => {
+      const calls = await getCalls()
+      expect(calls.indexReady).toBe(true)
+      expect(calls.items.map(item => item.seq).sort()).toEqual([0, 2])
+    })
+    const session = { id: header.id, header, inheritedEventCount: 0, snapshotEvents: () => history } as unknown as Session
+    history.push(assistant(3, time))
+    hooks.live!(session, history[3]!)
+    history.push(assistant(4, time), marker('session/end-seed', 5), assistant(6, time))
+    hooks.live!(session, history[6]!)
+    hooks.live!(session, history[6]!)
+    expect((await getCalls()).items.map(item => item.seq).sort()).toEqual([0, 2, 3, 4, 6])
+    expect(warn).not.toHaveBeenCalled()
+  } finally {
+    read.mockRestore()
+  }
+})
 
 describe('usage statistics core', () => {
   it('never counts synthetic injected user context as a human message', () => {

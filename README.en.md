@@ -63,6 +63,17 @@ dsh plugin --profile web remove dsh-usage-stats
 
 ## Fixed
 
+### Display issues
+
+`0.1.20` fixed clipped controls and overlapping text near the Windows title bar, along with clipped tooltips and hover ghosting in the daily trend chart.
+
+### Harness 0.2 compatibility and usage statistics
+
+- Updated dependency ranges and session history integration so Harness 0.2 loads the plugin at startup. [#11](https://github.com/lanlandeli/dsh-usage-stats/issues/11)
+- Replayed session history to recover missing calls after a resume and repair older indexes. [#9](https://github.com/lanlandeli/dsh-usage-stats/issues/9)
+- Made all provider and model combinations available in the expandable model list and included their usage in the trend chart. [#8](https://github.com/lanlandeli/dsh-usage-stats/issues/8)
+- Fixed pagination in call details. [#6](https://github.com/lanlandeli/dsh-usage-stats/issues/6)
+
 ### Duplicate official module risk
 
 `0.1.16` declares every DeepSeek Harness package used by the plugin as a peer dependency. This prevents plugin-private copies and split module identity inside a profile. The package check now rejects official modules placed in regular dependencies.
@@ -95,7 +106,7 @@ config:
 
 ## Compatibility
 
-The verified baseline is DeepSeek Harness `0.1.0-rc.6` with Node.js `22.19+` or `24+`. The plugin supports the official Web UI and desktop wrappers that load it.
+The tested baseline is DeepSeek Harness `0.2.2-rc.5` on the official Web UI and Windows Desktop. Installation, startup, and the stats API were also verified with the Web profile on `0.2.1-rc.2`. Running Harness `0.2.2-rc.5` through the CLI requires Node.js `24.9.0` or later.
 
 Harness is evolving rapidly. Only environments tested by this project are declared as verified. See [Compatibility](./docs/COMPATIBILITY.md) for details.
 
@@ -111,6 +122,9 @@ Do not include API keys, access tokens, or private local data in a public Issue.
 - Thanks to [@yzke](https://github.com/yzke) for proposing and implementing the Chinese and English UI adaptation in [#2](https://github.com/lanlandeli/dsh-usage-stats/pull/2).
 - Thanks to [@ogj130](https://github.com/ogj130) for the initial call-detail implementation in [#3](https://github.com/lanlandeli/dsh-usage-stats/pull/3).
 - Thanks to [@zhu637882-stack](https://github.com/zhu637882-stack) for reporting the duplicate official module risk in [#4](https://github.com/lanlandeli/dsh-usage-stats/issues/4).
+- Thanks to [@wuyudeyu](https://github.com/wuyudeyu) for reporting the call-detail pagination issue. [#6](https://github.com/lanlandeli/dsh-usage-stats/issues/6)
+- Thanks to [@z1178584203-max](https://github.com/z1178584203-max) for reporting truncated model usage and missing calls after a resume, and for providing reconciliation details. [#8](https://github.com/lanlandeli/dsh-usage-stats/issues/8) · [#9](https://github.com/lanlandeli/dsh-usage-stats/issues/9)
+- Thanks to [@YANLE790510](https://github.com/YANLE790510) for reporting that Harness 0.2 skipped loading the plugin at startup. [#11](https://github.com/lanlandeli/dsh-usage-stats/issues/11)
 
 ## License
 

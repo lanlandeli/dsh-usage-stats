@@ -1,9 +1,10 @@
-import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
+import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
+import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { CallRecord, CallsPage, StatsSnapshot, TaskScope } from '../types.js'
@@ -120,38 +121,160 @@ function Heatmap({ snapshot }: { snapshot: StatsSnapshot }): ReactNode {
   })}</div></div></section>{tip && createPortal(<div data-usage-stats className="us-floating-tip" role="tooltip" style={{ left: tip.x, top: tip.y }}>{tip.text}</div>, document.body)}</>
 }
 
+const MODEL_COLOR_COUNT = 6
+const OTHER_MODEL_COLOR = 'var(--us-chart-other)'
+
+function modelColor(index: number): string {
+  return index < MODEL_COLOR_COUNT ? `var(--us-chart-${index + 1})` : OTHER_MODEL_COLOR
+}
+
 function DailyChart({ snapshot }: { snapshot: StatsSnapshot }): ReactNode {
   const { t, lang, numberLocale } = useLocale()
-  const [tip, setTip] = useState<{ x: number; y: number; date: string; total: number; rows: { key: string; name: string; value: number; color: string }[] } | null>(null)
+  const [tip, setTip] = useState<{ anchor: HTMLElement; date: string; label: string; total: number; rows: { key: string; name: string; value: number; color: string }[] } | null>(null)
+  const panelRef = useRef<HTMLElement>(null)
+  const tooltipRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const panel = panelRef.current
+    const tooltip = tooltipRef.current
+    if (!tip || !panel || !tooltip) return
+    const scrollArea = panel.closest('.us-scroll')
+    const position = (): void => {
+      const anchor = tip.anchor.getBoundingClientRect()
+      const panelBounds = panel.getBoundingClientRect()
+      const scrollBounds = scrollArea?.getBoundingClientRect()
+      const left = Math.max(0, panelBounds.left) + 8
+      const right = Math.min(document.documentElement.clientWidth, panelBounds.right) - 8
+      const top = Math.max(0, scrollBounds?.top ?? 0) + 8
+      const bottom = Math.min(document.documentElement.clientHeight, scrollBounds?.bottom ?? Infinity) - 8
+      tooltip.style.maxWidth = `${Math.min(390, Math.max(0, right - left))}px`
+      const { offsetWidth: width, offsetHeight: height } = tooltip
+      const above = anchor.top - height - 10
+      const preferredTop = above >= top ? above : anchor.bottom + 10
+      tooltip.style.left = `${Math.max(left, Math.min(right - width, anchor.left + (anchor.width - width) / 2))}px`
+      tooltip.style.top = `${Math.max(top, Math.min(bottom - height, preferredTop))}px`
+      tooltip.style.visibility = anchor.bottom > top && anchor.top < bottom ? 'visible' : 'hidden'
+    }
+    position()
+    const resize = new ResizeObserver(position)
+    resize.observe(panel)
+    resize.observe(tooltip)
+    window.addEventListener('resize', position)
+    scrollArea?.addEventListener('scroll', position, { passive: true })
+    return () => {
+      resize.disconnect()
+      window.removeEventListener('resize', position)
+      scrollArea?.removeEventListener('scroll', position)
+    }
+  }, [tip])
   const max = Math.max(1, ...snapshot.days.map(day => day.tokens))
-  const visibleModels = snapshot.models.slice(0, 6)
-  const colors = ['#1684ff', '#219653', '#9368ef', '#f59e0b', '#ef5da8', '#22b8b5']
+  type Day = StatsSnapshot['days'][number]
+  const series = snapshot.models.slice(0, MODEL_COLOR_COUNT).map((model, index) => ({
+    key: model.key, name: model.model, provider: model.provider, color: modelColor(index),
+    value: (day: Day) => day.models[model.key] ?? 0,
+  }))
+  if (snapshot.models.length > MODEL_COLOR_COUNT) {
+    const top = [...series]
+    series.push({ key: 'other', name: t('otherModels'), provider: '', color: OTHER_MODEL_COLOR,
+      value: day => day.tokens - top.reduce((total, model) => total + model.value(day), 0) })
+  }
   const tickEvery = snapshot.days.length <= 8 ? 1 : Math.max(1, Math.ceil(snapshot.days.length / 7))
   const showTip = (target: HTMLElement, day: StatsSnapshot['days'][number]): void => {
-    const rect = target.getBoundingClientRect()
-    const rows = visibleModels.flatMap((model, index) => {
-      const value = day.models[model.key] ?? 0
-      return value === 0 ? [] : [{ key: model.key, name: model.model, value, color: colors[index] ?? colors[0]! }]
+    const rows = series.flatMap(model => {
+      const value = model.value(day)
+      return value === 0 ? [] : [{ key: model.key, name: model.provider ? `${model.name} · ${model.provider}` : model.name, value, color: model.color }]
     })
-    const halfWidth = Math.min(195, Math.max(130, window.innerWidth / 2 - 12))
-    const halfHeight = (52 + rows.length * 25) / 2
-    const x = Math.min(window.innerWidth - halfWidth - 12, Math.max(halfWidth + 12, rect.left + rect.width / 2))
-    const preferredY = rect.top > halfHeight + 24 ? rect.top - halfHeight - 12 : rect.bottom + halfHeight + 12
-    const y = Math.min(window.innerHeight - halfHeight - 12, Math.max(halfHeight + 12, preferredY))
-    setTip({ x, y, date: formatDateLabel(day.date, lang), total: day.tokens, rows })
+    setTip({ anchor: target, date: day.date, label: formatDateLabel(day.date, lang), total: day.tokens, rows })
   }
-  return <><section className="us-panel us-trend"><div className="us-panel-head"><span className="us-panel-title">{t('dailyTrend')}</span></div><div className="us-chart-frame"><div className="us-grid-lines"><i /><i /><i /><i /></div><div className="us-chart-scroll"><div className="us-chart" data-dense={snapshot.days.length > 14}>{snapshot.days.map((day, dayIndex) => <div className="us-bar-column" key={day.date}><div className="us-bar-wrap">{day.tokens > 0 && <div className="us-bar-hit" style={{ height: `${day.tokens / max * 100}%` }} tabIndex={0} aria-label={`${formatDateLabel(day.date, lang)}, ${compact(day.tokens, numberLocale)} tokens`} onMouseEnter={event => showTip(event.currentTarget, day)} onMouseLeave={() => setTip(null)} onFocus={event => showTip(event.currentTarget, day)} onBlur={() => setTip(null)}>{visibleModels.map((model, modelIndex) => {
-    const value = day.models[model.key] ?? 0
-    if (value === 0) return null
-    return <i className="us-bar-segment" key={model.key} style={{ height: `${value / day.tokens * 100}%`, background: colors[modelIndex] }} />
-  })}</div>}</div><span className="us-date-label">{dayIndex % tickEvery === 0 || dayIndex === snapshot.days.length - 1 ? formatDateLabel(day.date, lang) : ''}</span></div>)}</div></div></div><div className="us-legend">{visibleModels.map((model, index) => <span key={model.key}><i className="us-dot" style={{ background: colors[index] }} />{model.model}</span>)}</div></section>{tip && createPortal(<div data-usage-stats className="us-chart-tip" role="tooltip" style={{ left: tip.x, top: tip.y }}><div className="us-chart-tip-head"><strong>{tip.date}</strong><span>{compact(tip.total, numberLocale)} tokens</span></div>{tip.rows.map(row => <div className="us-chart-tip-row" key={row.key}><i style={{ background: row.color }} /><span>{row.name}</span><b>{new Intl.NumberFormat(numberLocale).format(row.value)}</b></div>)}</div>, document.body)}</>
+  return <><section className="us-panel us-trend" ref={panelRef}><div className="us-panel-head"><span className="us-panel-title">{t('dailyTrend')}</span></div><div className="us-chart-frame"><div className="us-grid-lines"><i /><i /><i /><i /></div><div className="us-chart-scroll"><div className="us-chart" data-dense={snapshot.days.length > 14}>
+    {snapshot.days.map((day, dayIndex) => <div className="us-bar-column" key={day.date} data-highlighted={tip?.date === day.date || undefined} onMouseEnter={event => {
+      const bar = event.currentTarget.querySelector<HTMLElement>('.us-bar-hit')
+      if (bar) showTip(bar, day)
+    }} onMouseLeave={() => setTip(null)}>
+      <div className="us-bar-wrap">
+        {day.tokens > 0 && <div className="us-bar-hit" style={{ height: `${day.tokens / max * 100}%` }} tabIndex={0} aria-label={`${formatDateLabel(day.date, lang)}, ${compact(day.tokens, numberLocale)} tokens`} onFocus={event => showTip(event.currentTarget, day)} onBlur={() => setTip(null)}>
+          {series.map(model => {
+            const value = model.value(day)
+            if (value === 0) return null
+            return <i className="us-bar-segment" key={model.key} style={{ height: `${value / day.tokens * 100}%`, background: model.color }} />
+          })}
+        </div>}
+      </div>
+      <span className="us-date-label">{dayIndex % tickEvery === 0 || dayIndex === snapshot.days.length - 1 ? formatDateLabel(day.date, lang) : ''}</span>
+    </div>)}
+  </div></div></div><div className="us-legend">{series.map(model => <span key={model.key} title={model.provider}><i className="us-dot" style={{ background: model.color }} />{model.name}{model.provider && series.some(other => other !== model && other.name === model.name) && ` · ${model.provider}`}</span>)}</div></section>{tip && createPortal(<div data-usage-stats className="us-chart-tip" role="tooltip" ref={tooltipRef}>
+    <div className="us-chart-tip-head"><strong>{tip.label}</strong><span>{compact(tip.total, numberLocale)} tokens</span></div>
+    {tip.rows.map(row => <div className="us-chart-tip-row" key={row.key}><i style={{ background: row.color }} /><span>{row.name}</span><b>{new Intl.NumberFormat(numberLocale).format(row.value)}</b></div>)}
+  </div>, document.body)}</>
+}
+
+function donutArc(start: number, end: number): string {
+  const point = (fraction: number): string => {
+    const angle = fraction * Math.PI * 2
+    return `${50 + 40 * Math.sin(angle)} ${50 - 40 * Math.cos(angle)}`
+  }
+  // Two arcs also cover the single-model case, where the endpoints coincide.
+  return `M ${point(start)} A 40 40 0 0 1 ${point((start + end) / 2)} A 40 40 0 0 1 ${point(end)}`
 }
 
 function ModelUsage({ snapshot }: { snapshot: StatsSnapshot }): ReactNode {
   const { t, numberLocale } = useLocale()
-  const p1 = Math.min(100, snapshot.models[0]?.percent ?? 0)
-  const p2 = Math.min(100, p1 + (snapshot.models[1]?.percent ?? 0))
-  return <section className="us-panel"><div className="us-panel-head"><span className="us-panel-title">{t('modelUsage')}</span><span className="us-panel-note">{t('tokenSummary')}</span></div><div className="us-model-layout"><div className="us-donut" style={{ '--us-p1': `${p1}%`, '--us-p2': `${p2}%` } as React.CSSProperties}><div className="us-donut-center">{compact(snapshot.totals.tokens, numberLocale)}<small>tokens</small></div></div><div>{snapshot.models.slice(0, 8).map(model => <div className="us-model-row" key={model.key}><span className="us-model-name"><i className="us-dot" />{model.model}</span><span className="us-model-percent">{model.percent.toFixed(model.percent < 10 ? 1 : 0)}%</span><span className="us-model-meta">{model.provider} · {compact(model.tokens, numberLocale)} tokens · {model.calls} {t('callsCount')}</span></div>)}</div></div></section>
+  const [expanded, setExpanded] = useState(false)
+  const [highlightedKey, setHighlightedKey] = useState<string | null>(null)
+  const topModels = snapshot.models.slice(0, MODEL_COLOR_COUNT)
+  const models = expanded ? snapshot.models : topModels
+  const total = snapshot.totals.tokens
+  const otherCount = snapshot.models.length - topModels.length
+  const otherTokens = total - topModels.reduce((sum, model) => sum + model.tokens, 0)
+  const series = topModels.map((model, index) => ({
+    key: model.key, label: model.model, name: `${model.model} · ${model.provider}`, tokens: model.tokens, color: modelColor(index),
+  }))
+  const otherLabel = t('otherModels')
+  if (otherTokens > 0) series.push({ key: 'other', label: otherLabel, name: otherLabel, tokens: otherTokens, color: OTHER_MODEL_COLOR })
+  let runningTokens = 0
+  const segments = series.filter(model => model.tokens > 0).map(model => {
+    const start = runningTokens / total
+    runningTokens += model.tokens
+    return { ...model, path: donutArc(start, runningTokens / total) }
+  })
+  const highlighted = segments.find(model => model.key === highlightedKey)
+  const shownTokens = highlighted?.tokens ?? total
+  const percent = (value: number): string => value > 0 && value < 0.1 ? '<0.1%' : `${value.toFixed(1)}%`
+  return <section className="us-panel">
+    <div className="us-panel-head"><span className="us-panel-title">{t('modelUsage')}</span><span className="us-panel-note">{t('tokenSummary')}</span></div>
+    {models.length === 0 ? <p className="us-panel-note">{t('noData')}</p> : <div className="us-model-layout">
+      <div className="us-donut">
+        <svg className="us-donut-ring" viewBox="0 0 100 100" role="group" aria-label={t('modelUsage')} onMouseLeave={() => setHighlightedKey(null)}>
+          {segments.length === 0 && <circle className="us-donut-track" cx="50" cy="50" r="40" aria-hidden="true" />}
+          {segments.map(model => <path key={model.key} className="us-donut-segment" d={model.path} stroke={model.color} tabIndex={0}
+            aria-label={`${model.name}, ${percent(model.tokens / total * 100)}`} data-highlighted={highlightedKey === model.key || undefined}
+            onMouseEnter={() => setHighlightedKey(model.key)} onMouseLeave={() => setHighlightedKey(null)}
+            onFocus={() => setHighlightedKey(model.key)} onBlur={() => setHighlightedKey(null)} />)}
+        </svg>
+        <div className="us-donut-center" title={shownTokens.toLocaleString(numberLocale)}>
+          <strong>{compact(shownTokens, numberLocale)}</strong><span>{highlighted?.label ?? 'Tokens'}</span>
+        </div>
+      </div>
+      <div className="us-model-list">
+        {models.map((model, index) => {
+          const key = index < MODEL_COLOR_COUNT ? model.key : 'other'
+          return <div className="us-model-row" key={model.key} data-highlighted={highlighted?.key === key || undefined}
+            onMouseEnter={() => setHighlightedKey(model.tokens > 0 ? key : null)} onMouseLeave={() => setHighlightedKey(null)}>
+            <i className="us-dot" style={{ background: modelColor(index) }} aria-hidden="true" />
+            <span className="us-model-name" title={model.model}>{model.model}</span>
+            <span className="us-model-percent">{percent(model.percent)}</span>
+            <span className="us-model-meta">{model.provider} · {compact(model.tokens, numberLocale)} tokens · {model.calls} {t('callsCount')}</span>
+          </div>
+        })}
+        {otherCount > 0 && !expanded && <div className="us-model-row us-model-other" data-highlighted={highlighted?.key === 'other' || undefined}
+          onMouseEnter={() => setHighlightedKey(otherTokens > 0 ? 'other' : null)} onMouseLeave={() => setHighlightedKey(null)}>
+          <i className="us-dot" style={{ background: OTHER_MODEL_COLOR }} aria-hidden="true" />
+          <span className="us-model-name">{otherLabel}</span>
+          <span className="us-model-percent">{percent(total > 0 ? otherTokens / total * 100 : 0)}</span>
+        </div>}
+        {otherCount > 0 && <button type="button" className="us-model-toggle" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>{expanded ? t('showFewerModels') : t('showAllModels', { count: snapshot.models.length })}</button>}
+      </div>
+    </div>}
+  </section>
 }
 
 function Breakdown({ snapshot }: { snapshot: StatsSnapshot }): ReactNode {
@@ -240,6 +363,7 @@ function CallsPanel({ snapshot, scope, workspace, days }: { snapshot: StatsSnaps
   const [pageSize, setPageSize] = useState(initialPageSize)
   const [maxRecords, setMaxRecords] = useState(initialMaxRecords)
   const [data, setData] = useState<CallsPage | null>(null)
+  const [loadedQuery, setLoadedQuery] = useState<URLSearchParams | null>(null)
   const [error, setError] = useState<string | null>(null)
   const range = useMemo(() => ({ from: localDate(-(days - 1)), to: localDate() }), [days])
   const query = useMemo(() => {
@@ -264,24 +388,62 @@ function CallsPanel({ snapshot, scope, workspace, days }: { snapshot: StatsSnaps
   }, [maxRecords])
   useEffect(() => {
     const abort = new AbortController()
+    let retry: number | undefined
     setError(null)
-    fetch(`/usage-stats/v1/calls?${query}`, { signal: abort.signal, headers: { accept: 'application/json' } })
-      .then(async response => { if (!response.ok) throw new Error((await response.json() as { error?: string }).error ?? `HTTP ${response.status}`); return response.json() as Promise<CallsPage> })
-      .then(setData).catch((reason: unknown) => { if ((reason as { name?: string }).name !== 'AbortError') setError(reason instanceof Error ? reason.message : String(reason)) })
-    return () => { abort.abort() }
-  }, [query])
+    const load = async (): Promise<void> => {
+      try {
+        const response = await fetch(`/usage-stats/v1/calls?${query}`, { signal: abort.signal, headers: { accept: 'application/json' } })
+        if (!response.ok) throw new Error((await response.json() as { error?: string }).error ?? `HTTP ${response.status}`)
+        const result: CallsPage = await response.json()
+        if (abort.signal.aborted) return
+        const lastPage = Math.max(1, Math.ceil(result.total / result.pageSize))
+        if (result.indexReady && result.page > lastPage) {
+          setPage(lastPage)
+          return
+        }
+        setData(result)
+        setLoadedQuery(query)
+        if (!result.indexReady) retry = window.setTimeout(() => { void load() }, 500)
+      } catch (reason) {
+        if (!abort.signal.aborted) setError(reason instanceof Error ? reason.message : String(reason))
+      }
+    }
+    void load()
+    return () => { abort.abort(); window.clearTimeout(retry) }
+  }, [query, snapshot.index.ready])
   const modelOptions = useMemo(() => ['', ...new Set((snapshot.models ?? []).map(item => item.model))], [snapshot.models])
   const providerOptions = useMemo(() => ['', ...new Set((snapshot.models ?? []).map(item => item.provider))], [snapshot.models])
   const hasFilters = model !== '' || provider !== '' || minInput !== '' || minOutput !== ''
   const clearFilters = (): void => {
     setModel(''); setProvider(''); setMinInput(''); setMinOutput(''); setDebouncedMinInput(''); setDebouncedMinOutput(''); setPage(1)
   }
+  const pending = loadedQuery !== query
   const content: ReactNode = error ? <div className="us-state"><div><p>{t('callsLoadError')}</p><small>{error}</small></div></div>
     : data === null ? <div className="us-state"><div><div className="us-spinner" />{t('callsLoading')}</div></div>
     : !data.indexReady ? <div className="us-state">{t('callsIndexing')}</div>
     : data.items.length === 0 ? <div className="us-state">{t('callsEmpty')}</div>
-    : <div className="us-calls-wrap"><table className="us-calls-table" aria-label={t('callsTitle')}><colgroup><col className="us-col-time" /><col className="us-col-duration" /><col className="us-col-token" /><col className="us-col-token" /><col className="us-col-cache" /><col className="us-col-model" /><col className="us-col-effort" /></colgroup><thead><tr><th>{t('colTime')}</th><th className="us-number">{t('colDuration')}</th><th className="us-number">{t('colInput')}</th><th className="us-number">{t('colOutput')}</th><th className="us-number">{t('colCacheRate')}</th><th>{t('colModel')}</th><th className="us-center">{t('colEffort')}</th></tr></thead><tbody>{data.items.map(item => <tr key={item.key}><td className="us-calls-time" title={formatExactTime(item.time, numberLocale)}>{formatCallTime(item.time)}</td><td className="us-number">{formatCallDuration(item.durationMs, t)}</td><td className="us-number" title={formatExactTokens(item.tokens.input, numberLocale)}>{formatCallTokens(item.tokens.input, numberLocale)}</td><td className="us-number" title={formatExactTokens(item.tokens.output, numberLocale)}>{formatCallTokens(item.tokens.output, numberLocale)}</td><td className="us-number">{callCachePercent(item.tokens, t)}</td><td className="us-calls-model" title={`${item.provider}/${item.model}`}>{item.model}</td><td className={item.effort === null ? 'us-calls-effort us-center is-empty' : 'us-calls-effort us-center'}>{formatEffort(item.effort, t)}</td></tr>)}</tbody></table><div className="us-calls-pager"><span>{t('pageInfo', { start: (page - 1) * pageSize + 1, end: Math.min(page * pageSize, data.total), total: data.total })}</span><div className="us-calls-page-buttons"><button type="button" aria-label={t('prevPage')} title={t('prevPage')} disabled={page <= 1} onClick={() => setPage(page - 1)}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m9.5 4-4 4 4 4" /></svg></button><button type="button" aria-label={t('nextPage')} title={t('nextPage')} disabled={!data.hasMore} onClick={() => setPage(page + 1)}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6.5 4 4 4-4 4" /></svg></button></div></div></div>
-  return <section className="us-panel"><div className="us-panel-head"><span className="us-panel-title">{t('callsTitle')}</span><span className="us-panel-note">{t('callsNote')}</span></div><div className="us-calls-toolbar">
+    : <div aria-busy={pending}>
+      <div className="us-calls-wrap"><table className="us-calls-table" aria-label={t('callsTitle')}>
+        <thead><tr><th>{t('colTime')}</th><th>{t('colDuration')}</th><th>{t('colInput')}</th><th>{t('colOutput')}</th><th>{t('colCacheRate')}</th><th>{t('colModel')}</th><th>{t('colEffort')}</th></tr></thead>
+        <tbody>{data.items.map(item => <tr key={item.key}>
+          <td className="us-calls-time" title={formatExactTime(item.time, numberLocale)}>{formatCallTime(item.time)}</td>
+          <td>{formatCallDuration(item.durationMs, t)}</td>
+          <td title={formatExactTokens(item.tokens.input, numberLocale)}>{formatCallTokens(item.tokens.input, numberLocale)}</td>
+          <td title={formatExactTokens(item.tokens.output, numberLocale)}>{formatCallTokens(item.tokens.output, numberLocale)}</td>
+          <td>{callCachePercent(item.tokens, t)}</td>
+          <td className="us-calls-model" title={`${item.provider}/${item.model}`}>{item.model}</td>
+          <td className={item.effort === null ? 'us-calls-effort is-empty' : 'us-calls-effort'}>{formatEffort(item.effort, t)}</td>
+        </tr>)}</tbody>
+      </table></div>
+      <div className="us-calls-pager">
+        <span aria-live="polite">{t('pageInfo', { start: (data.page - 1) * data.pageSize + 1, end: Math.min(data.page * data.pageSize, data.total), total: data.total })}</span>
+        <div className="us-calls-page-buttons">
+          <button type="button" aria-label={t('prevPage')} title={t('prevPage')} disabled={pending || data.page <= 1} onClick={() => setPage(data.page - 1)}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m9.5 4-4 4 4 4" /></svg></button>
+          <button type="button" aria-label={t('nextPage')} title={t('nextPage')} disabled={pending || !data.hasMore} onClick={() => setPage(data.page + 1)}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6.5 4 4 4-4 4" /></svg></button>
+        </div>
+      </div>
+    </div>
+  return <section className="us-panel us-calls-panel"><div className="us-panel-head"><span className="us-panel-title">{t('callsTitle')}</span><span className="us-panel-note">{t('callsNote')}</span></div><div className="us-calls-toolbar">
     <SelectControl className="us-calls-select" label={t('colModel')} value={model} options={modelOptions.map(value => ({ value, label: value === '' ? t('allModels') : value }))} onChange={value => { setModel(value); setPage(1) }} />
     <SelectControl className="us-calls-select" label={t('allProviders')} value={provider} options={providerOptions.map(value => ({ value, label: value === '' ? t('allProviders') : value }))} onChange={value => { setProvider(value); setPage(1) }} />
     <label className="us-calls-number-field"><input className="us-calls-number-input" type="text" inputMode="numeric" value={minInput} aria-label={t('minInput')} placeholder={t('minInput')} onChange={event => { setMinInput(event.target.value.replace(/\D/g, '')); setPage(1) }} /><span>{t('tokenUnit')}</span></label>
@@ -307,29 +469,42 @@ function Dashboard({ hide }: { hide: () => void }): ReactNode {
     if (workspace) params.set('workspace', workspace)
     return params
   }, [range, scope, workspace])
-  const refresh = useCallback((signal?: AbortSignal) => {
-    setError(null)
-    fetch(`/usage-stats/v1/snapshot?${query}`, { signal: signal ?? null, headers: { accept: 'application/json' } })
-      .then(async response => { if (!response.ok) throw new Error((await response.json() as { error?: string }).error ?? `HTTP ${response.status}`); return response.json() as Promise<StatsSnapshot> })
-      .then(setSnapshot).catch((reason: unknown) => { if ((reason as { name?: string }).name !== 'AbortError') setError(reason instanceof Error ? reason.message : String(reason)) })
-  }, [query])
-  useEffect(() => { const abort = new AbortController(); refresh(abort.signal); return () => { abort.abort() } }, [refresh])
   useEffect(() => {
     const abort = new AbortController()
-    const params = new URLSearchParams({ from: localDate(-364), to: localDate(), scope, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' })
-    if (workspace) params.set('workspace', workspace)
-    fetch(`/usage-stats/v1/snapshot?${params}`, { signal: abort.signal, headers: { accept: 'application/json' } })
-      .then(response => response.ok ? response.json() as Promise<StatsSnapshot> : Promise.reject(new Error(`HTTP ${response.status}`)))
-      .then(setHeatmap).catch((reason: unknown) => { if ((reason as { name?: string }).name !== 'AbortError') setHeatmap(null) })
-    return () => { abort.abort() }
-  }, [scope, workspace])
+    let retry: number | undefined
+    const heatQuery = new URLSearchParams(query)
+    heatQuery.set('from', localDate(-364))
+    setError(null)
+    const read = async (params: URLSearchParams): Promise<StatsSnapshot> => {
+      const response = await fetch(`/usage-stats/v1/snapshot?${params}`, { signal: abort.signal, headers: { accept: 'application/json' } })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      return response.json()
+    }
+    const load = async (): Promise<void> => {
+      try {
+        const next = await read(query)
+        if (abort.signal.aborted) return
+        setSnapshot(next)
+        if (next.index.ready === false) {
+          retry = window.setTimeout(() => { void load() }, 500)
+          return
+        }
+        const year = await read(heatQuery).catch(() => null)
+        if (!abort.signal.aborted) setHeatmap(year)
+      } catch (reason) {
+        if (!abort.signal.aborted) setError(reason instanceof Error ? reason.message : String(reason))
+      }
+    }
+    void load()
+    return () => { abort.abort(); window.clearTimeout(retry) }
+  }, [query])
   useEffect(() => { const onKey = (event: KeyboardEvent): void => { if (event.key === 'Escape') hide() }; window.addEventListener('keydown', onKey); return () => { window.removeEventListener('keydown', onKey) } }, [hide])
   const exportUrl = (format: 'csv' | 'json'): string => `/usage-stats/v1/export.${format}?${query}`
   const workspaceOptions = useMemo<SelectOption[]>(() => [{ value: '', label: t('allWorkspaces') }, ...(snapshot?.workspaces.map(item => ({ value: item.path, label: `${item.path} (${item.sessions})` })) ?? [])], [snapshot?.workspaces, t])
   const scopeOptions: readonly SelectOption[] = [{ value: 'all', label: t('allTasks') }, { value: 'main', label: t('mainOnly') }, { value: 'subtasks', label: t('subtasksOnly') }]
   return <div data-usage-stats className="us-shell" role="dialog" aria-modal="true" aria-label={t('title')}>
-    <header className="us-top"><div className="us-heading"><div className="us-title">{t('title')}</div><span className="us-tab">{t('appUsage')}</span></div><button className="us-back" onClick={hide}><Icon name="back" size={17} />{t('back')}</button></header>
     <main className="us-scroll"><div className="us-content">
+      <header className="us-top"><h1 className="us-title">{t('title')}</h1><button type="button" className="us-back" onClick={hide}><Icon name="back" size={17} />{t('back')}</button></header>
       <div className="us-range-row"><span className="us-range-label">{t('rangeLabel')}</span><div className="us-segment" aria-label={t('rangeLabel')}><button aria-pressed={days === 7} onClick={() => { setDays(7) }}>{t('last7Days')}</button><button aria-pressed={days === 30} onClick={() => { setDays(30) }}>{t('last30Days')}</button></div></div>
       <div className="us-toolbar us-filterbar">
         <SelectControl label={t('workspace')} value={workspace} options={workspaceOptions} onChange={setWorkspace} />
@@ -350,8 +525,7 @@ function Overlay({ useVisibility, hide }: OverlayProps): ReactNode {
 }
 
 export function apply(ctx: ClientContext & { locale: LocaleRuntime }): void {
-  const uninstallLocale = installLocale(ctx.locale)
-  ctx.effect(() => uninstallLocale, 'usage-stats: locale dictionaries')
+  ctx.effect(() => installLocale(ctx.locale), 'usage-stats: locale dictionaries')
   const style = document.createElement('style')
   style.dataset.plugin = 'dsh-usage-stats'
   style.textContent = styles

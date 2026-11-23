@@ -36,8 +36,13 @@ await new Promise((resolvePromise, reject) => {
 
 let id = 0
 const pending = new Map()
+const browserErrors = []
 socket.addEventListener('message', event => {
   const message = JSON.parse(event.data)
+  if (message.method === 'Runtime.exceptionThrown') browserErrors.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text)
+  if (message.method === 'Runtime.consoleAPICalled' && ['error', 'warning'].includes(message.params.type)) {
+    browserErrors.push(message.params.args.map(arg => arg.description ?? arg.value).join(' '))
+  }
   const waiter = pending.get(message.id)
   if (!waiter) return
   pending.delete(message.id)
@@ -58,19 +63,24 @@ await send('Page.enable')
 await send('Runtime.enable')
 await send('Page.navigate', { url: appUrl })
 await waitForValue(() => evaluate(`document.readyState === 'complete'`), 'page load')
-await waitForValue(() => evaluate(`Boolean(document.querySelector('[data-usage-stats].us-nav'))`), 'sidebar entry')
+try {
+  await waitForValue(() => evaluate(`Boolean(document.querySelector('[data-usage-stats].us-nav'))`), 'sidebar entry')
+} catch (error) {
+  const pageText = await evaluate(`document.body.innerText.slice(0, 1200)`)
+  throw new Error(`${error.message}\n${pageText}\n${browserErrors.join('\n')}`, { cause: error })
+}
+const previewNotice = `[...document.querySelectorAll('[role="dialog"]')].find(dialog => /^(内测声明|预览版说明)/.test(dialog.innerText.trim()))`
+const dismissPreview = () => waitForValue(() => evaluate(`(() => {
+  const notice = ${previewNotice}
+  if (!notice) return true
+  const button = [...notice.querySelectorAll('button')].find(node => node.innerText.trim() === '继续')
+  if (button && !button.disabled) button.click()
+  return false
+})()`), 'Harness preview notice to close')
+await dismissPreview()
 await evaluate(`document.querySelector('[data-usage-stats].us-nav').click()`)
 await waitForValue(() => evaluate(`document.querySelectorAll('.us-card').length === 6`), 'dashboard')
-await new Promise(resolvePromise => setTimeout(resolvePromise, 250))
-await evaluate(`(() => {
-  const notice = [...document.querySelectorAll('h1, h2, h3, div')].find(node => node.textContent?.trim() === '内测声明')
-  if (!notice) return false
-  const button = [...document.querySelectorAll('button')].find(node => node.textContent?.trim() === '继续')
-  if (!button) return false
-  button.click()
-  return true
-})()`)
-await new Promise(resolvePromise => setTimeout(resolvePromise, 250))
+await dismissPreview()
 
 const report = await evaluate(`(() => {
   const columns = [...document.querySelectorAll('.us-bar-column')]
@@ -95,6 +105,176 @@ if (report.cards !== 6 || report.dateInputs !== 0 || report.selects !== 6 || rep
   throw new Error(`UI contract failed: ${JSON.stringify(report)}`)
 }
 
+const firstCall = 'document.querySelector(".us-calls-table tbody tr td")?.title'
+const firstPage = await evaluate(firstCall)
+const clickPage = async index => {
+  const point = await evaluate(`(async () => {
+    const button = document.querySelectorAll('.us-calls-page-buttons button')[${index}]
+    if (button.disabled) throw new Error('Pagination button is disabled')
+    button.scrollIntoView({ block: 'center', behavior: 'instant' })
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    const rect = button.getBoundingClientRect()
+    const x = rect.left + rect.width / 2
+    const y = rect.top + rect.height / 2
+    const hit = document.elementFromPoint(x, y)
+    if (!button.contains(hit)) {
+      const dialogs = [...document.querySelectorAll('[role="dialog"]:not(.us-shell), dialog')].map(dialog => dialog.innerText.slice(0, 600))
+      throw new Error('Pagination obscured by ' + hit?.parentElement?.innerText.slice(0, 600) + ' · ' + JSON.stringify(dialogs))
+    }
+    return { x, y }
+  })()`)
+  await send('Input.dispatchMouseEvent', { ...point, type: 'mouseMoved' })
+  await send('Input.dispatchMouseEvent', { ...point, type: 'mousePressed', button: 'left', clickCount: 1 })
+  await send('Input.dispatchMouseEvent', { ...point, type: 'mouseReleased', button: 'left', clickCount: 1 })
+}
+await clickPage(1)
+await waitForValue(() => evaluate(`document.querySelector('.us-calls-pager span').textContent.startsWith('6–')`), 'page two')
+if (await evaluate(firstCall) === firstPage) throw new Error('Page two did not replace the first page rows')
+await clickPage(0)
+await waitForValue(() => evaluate(`${firstCall} === ${JSON.stringify(firstPage)}`), 'return to page one')
+await send('Emulation.setDeviceMetricsOverride', { width: 420, height: 720, deviceScaleFactor: 1, mobile: false })
+await clickPage(1)
+await waitForValue(() => evaluate(`document.querySelector('.us-calls-pager span').textContent.startsWith('6–')`), 'page two on narrow screen')
+await clickPage(0)
+await waitForValue(() => evaluate(`document.querySelector('.us-calls-pager span').textContent.startsWith('1–')`), 'page one on narrow screen')
+await send('Emulation.clearDeviceMetricsOverride')
+
+const modelReport = await evaluate(`(() => {
+  const toggle = document.querySelector('.us-model-toggle')
+  const initial = document.querySelectorAll('.us-model-row:not(.us-model-other)').length
+  toggle.click()
+  return initial
+})()`)
+await waitForValue(() => evaluate(`document.querySelectorAll('.us-model-row').length === 8`), 'expanded model list')
+await evaluate(`document.querySelector('.us-model-toggle').click()`)
+const chartComplete = await evaluate(`Array.from(document.querySelectorAll('.us-bar-hit')).every(bar => Math.abs(Array.from(bar.children).reduce((total, segment) => total + parseFloat(segment.style.height), 0) - 100) < .01)`)
+const chartMatchesDonut = await evaluate(`(() => {
+  const legendColors = [...document.querySelectorAll('.us-legend .us-dot')].map(dot => getComputedStyle(dot).backgroundColor)
+  const donutColors = [...document.querySelectorAll('.us-donut-segment')].map(segment => getComputedStyle(segment).stroke)
+  return legendColors.length === 7 && new Set(legendColors).size === legendColors.length && legendColors.join() === donutColors.join()
+})()`)
+if (modelReport !== 6 || !chartComplete || !chartMatchesDonut) throw new Error('Model list, trend, or donut is incomplete')
+
+const hoverPoint = async (selector, location) => {
+  const point = await evaluate(`(() => {
+    const element = document.querySelector(${JSON.stringify(selector)})
+    element.scrollIntoView({ block: 'center', behavior: 'instant' })
+    const rect = element.getBoundingClientRect()
+    return ${location}
+  })()`)
+  await send('Input.dispatchMouseEvent', { ...point, type: 'mouseMoved' })
+}
+const firstCard = 'document.querySelector(".us-card")'
+const cardBackground = await evaluate(`getComputedStyle(${firstCard}).backgroundColor`)
+await hoverPoint('.us-card', '{ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }')
+await waitForValue(() => evaluate(`getComputedStyle(${firstCard}).backgroundColor !== ${JSON.stringify(cardBackground)}`), 'summary card hover')
+
+await hoverPoint('.us-bar-column:has(.us-bar-hit)', '{ x: rect.left + rect.width / 2, y: rect.top + 12 }')
+await waitForValue(() => evaluate(`Boolean(document.querySelector('.us-bar-column[data-highlighted] .us-bar-hit') && document.querySelector('.us-chart-tip'))`), 'trend column hover above the bar')
+await waitForValue(() => evaluate(`(() => {
+  const active = document.querySelector('.us-bar-column[data-highlighted]')
+  const tip = getComputedStyle(document.querySelector('.us-chart-tip'))
+  return getComputedStyle(active, '::before').content === 'none'
+    && getComputedStyle(active.querySelector('.us-bar-segment')).filter !== 'none'
+    && [...document.querySelectorAll('.us-bar-column:not([data-highlighted]) .us-bar-hit')].every(bar =>
+      getComputedStyle(bar).opacity === '1' && [...bar.children].every(segment => {
+        const style = getComputedStyle(segment)
+        return style.filter === 'none' && style.opacity === '1'
+      }))
+    && tip.boxShadow === 'none' && tip.backdropFilter === 'none' && tip.backgroundColor.startsWith('rgb(')
+})()`), 'bar hover highlights only the selected bar without a ghost overlay')
+
+const checkTooltipBounds = label => waitForValue(() => evaluate(`(() => {
+  const tip = document.querySelector('.us-chart-tip')
+  if (!tip || getComputedStyle(tip).visibility !== 'visible') return false
+  const box = tip.getBoundingClientRect()
+  const panel = document.querySelector('.us-trend').getBoundingClientRect()
+  const scroll = document.querySelector('.us-scroll').getBoundingClientRect()
+  return box.left >= panel.left + 7 && box.right <= panel.right - 7
+    && box.top >= scroll.top + 7 && box.bottom <= scroll.bottom - 7
+    && [...tip.querySelectorAll('.us-chart-tip-row span, .us-chart-tip-row b')].every(cell => cell.scrollWidth <= cell.clientWidth + 1)
+})()`), label)
+const columnTop = '{ x: rect.left + rect.width / 2, y: rect.top + 12 }'
+const lastActiveColumn = '.us-bar-column:nth-last-child(1 of :has(.us-bar-hit))'
+await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 720, deviceScaleFactor: 1, mobile: false })
+await hoverPoint('.us-bar-column:has(.us-bar-hit)', columnTop)
+await checkTooltipBounds('trend tooltip stays inside the left edge')
+await hoverPoint(lastActiveColumn, columnTop)
+await checkTooltipBounds('trend tooltip stays inside the right edge')
+await send('Emulation.setDeviceMetricsOverride', { width: 280, height: 580, deviceScaleFactor: 1, mobile: false })
+await hoverPoint(lastActiveColumn, columnTop)
+await checkTooltipBounds('trend tooltip and token counts fit a narrow window')
+await send('Emulation.clearDeviceMetricsOverride')
+
+await hoverPoint('.us-donut-segment', `(() => {
+  const point = element.getPointAtLength(element.getTotalLength() / 2).matrixTransform(element.getScreenCTM())
+  return { x: point.x, y: point.y }
+})()`)
+await waitForValue(() => evaluate(`Boolean(document.querySelector('.us-donut-segment[data-highlighted]') && document.querySelector('.us-model-row[data-highlighted]') && document.querySelector('.us-donut-center span').textContent !== 'Tokens')`), 'donut segment hover and legend highlight')
+await waitForValue(() => evaluate(`(() => {
+  const active = document.querySelector('.us-donut-segment[data-highlighted]')
+  return parseFloat(getComputedStyle(active).strokeWidth) > 9
+    && [...document.querySelectorAll('.us-donut-segment:not([data-highlighted])')].every(segment => {
+      const style = getComputedStyle(segment)
+      return style.opacity === '1' && style.strokeOpacity === '1' && parseFloat(style.strokeWidth) === 9
+    })
+})()`), 'donut hover highlights only the selected segment')
+await hoverPoint('.us-model-row:nth-child(2)', '{ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }')
+await waitForValue(() => evaluate(`document.querySelector('.us-donut-segment:nth-child(2)').hasAttribute('data-highlighted')`), 'model legend hover selects its donut segment')
+await send('Input.dispatchMouseEvent', { x: 5, y: 5, type: 'mouseMoved' })
+await waitForValue(() => evaluate(`!document.querySelector('.us-donut-segment[data-highlighted]') && !document.querySelector('.us-bar-column[data-highlighted]')`), 'clear chart hover')
+
+await send('Emulation.setDeviceMetricsOverride', { width: 360, height: 730, deviceScaleFactor: 1, mobile: false })
+const windowsLayout = await evaluate(`(() => {
+  const root = document.documentElement
+  root.setAttribute('data-windows-titlebar', '')
+  root.style.setProperty('--dsh-windows-titlebar-height', '52px')
+  const shell = document.querySelector('.us-shell')
+  const scroll = document.querySelector('.us-scroll')
+  scroll.scrollTop = 0
+  const back = document.querySelector('.us-back')
+  const captionBottom = shell.closest('[data-shell-overlay]').getBoundingClientRect().top + 52
+  const box = back.getBoundingClientRect()
+  const backVisible = back.contains(document.elementFromPoint(box.right - 4, box.top + box.height / 2)) && box.top >= captionBottom && box.right <= innerWidth
+  const label = document.querySelector('.us-range-label').getBoundingClientRect()
+  const rangeButtons = document.querySelector('.us-segment').getBoundingClientRect()
+  const rangeSeparated = label.top >= captionBottom && (label.right <= rangeButtons.left || label.bottom <= rangeButtons.top) && rangeButtons.right <= innerWidth
+  scroll.scrollTop = captionBottom + 36
+  const scrollClip = scroll.getBoundingClientRect().top >= captionBottom
+  root.removeAttribute('data-windows-titlebar')
+  root.style.removeProperty('--dsh-windows-titlebar-height')
+  return { backVisible, rangeSeparated, scrollClip }
+})()`)
+await send('Emulation.clearDeviceMetricsOverride')
+if (!Object.values(windowsLayout).every(Boolean)) throw new Error(`Windows title bar overlaps the dashboard: ${JSON.stringify(windowsLayout)}`)
+
+const themeReport = await evaluate(`(() => {
+  const shell = document.querySelector('.us-shell')
+  document.body.style.setProperty('--dsw-alias-bg-base', '#ffffff6b')
+  document.body.removeAttribute('data-ds-dark-theme')
+  const light = getComputedStyle(shell).backgroundColor
+  document.body.setAttribute('data-ds-dark-theme', '')
+  const dark = getComputedStyle(shell).backgroundColor
+  const darkSurfaces = ['.us-card', '.us-chart-frame', '.us-select-trigger'].map(selector =>
+    getComputedStyle(document.querySelector(selector)).backgroundColor)
+  document.body.removeAttribute('data-ds-dark-theme')
+  document.body.style.removeProperty('--dsw-alias-bg-base')
+  return { light, dark, darkSurfaces }
+})()`)
+if (!themeReport.light.startsWith('rgb(') || !themeReport.dark.startsWith('rgb(') || themeReport.light === themeReport.dark) {
+  throw new Error(`Dashboard surfaces must be opaque in both themes: ${JSON.stringify(themeReport)}`)
+}
+if (![themeReport.dark, ...themeReport.darkSurfaces].every(color => /^rgb\((\d+), \1, \1\)$/.test(color))) {
+  throw new Error(`Dark dashboard surfaces must be neutral: ${JSON.stringify(themeReport)}`)
+}
+const followsHostFont = await evaluate(`(() => {
+  document.body.style.setProperty('--dsh-font-family-text', 'monospace')
+  const follows = ['.us-title', '.us-select-trigger', '.us-card-value', '.us-calls-table'].every(selector => getComputedStyle(document.querySelector(selector)).fontFamily.startsWith('monospace'))
+  document.body.style.removeProperty('--dsh-font-family-text')
+  return follows
+})()`)
+if (!followsHostFont) throw new Error('Dashboard typography does not follow the Harness font preference')
+
 if (screenshotDir) {
   await mkdir(screenshotDir, { recursive: true })
   const capture = async (filename, captureBeyondViewport = true) => {
@@ -105,7 +285,7 @@ if (screenshotDir) {
   }
   await evaluate(`document.body.removeAttribute('data-ds-dark-theme'); document.querySelector('.us-scroll').scrollTop = 0`)
   await new Promise(resolvePromise => setTimeout(resolvePromise, 900))
-  const fullHeight = await evaluate(`Math.ceil(document.querySelector('.us-top').offsetHeight + document.querySelector('.us-scroll').scrollHeight)`)
+  const fullHeight = await evaluate(`document.querySelector('.us-scroll').scrollHeight`)
   await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: fullHeight, deviceScaleFactor: 1.5, mobile: false })
   await new Promise(resolvePromise => setTimeout(resolvePromise, 350))
   await capture('dashboard-light-full.png')
@@ -164,6 +344,8 @@ if (screenshotDir) {
     }
   }
   await addFrame(900)
+  await hover('.us-card')
+  await addFrame(700)
   const heatTop = await evaluate(`Math.max(0, document.querySelector('.us-heat-panel').offsetTop - 18)`)
   await scrollTo(heatTop, 3)
   await hover('.us-cell-tip[data-level="5"]')
@@ -172,6 +354,10 @@ if (screenshotDir) {
   await scrollTo(trendTop, 6)
   await hover('.us-bar-hit')
   await addFrame(1050)
+  const modelTop = await evaluate(`Math.max(0, document.querySelector('.us-model-layout').closest('.us-panel').offsetTop - 18)`)
+  await scrollTo(modelTop, 5)
+  await hover('.us-model-row:nth-child(2)')
+  await addFrame(850)
   const callsTop = await evaluate(`Math.max(0, document.querySelector('.us-calls-table').closest('.us-panel').offsetTop - 18)`)
   await scrollTo(callsTop, 9)
   await hover('.us-calls-table tbody tr')

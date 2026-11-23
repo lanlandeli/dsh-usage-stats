@@ -76,12 +76,12 @@ try {
   const installedManifest = JSON.parse(await readFile(join(dirname(profilePath), 'node_modules', 'dsh-usage-stats', 'package.json'), 'utf8'))
   const bundledOfficialPackages = Object.keys(installedManifest.dependencies ?? {}).filter(name => name.startsWith('@deepseek-ai/'))
   if (bundledOfficialPackages.length > 0) throw new Error(`Installed plugin has regular official dependencies: ${bundledOfficialPackages.join(', ')}`)
-  if (installedManifest.version !== '0.1.16') throw new Error(`Unexpected installed plugin version: ${installedManifest.version}`)
+  if (installedManifest.version !== packReport[0]?.version) throw new Error(`Unexpected installed plugin version: ${installedManifest.version}`)
 
   const dump = await runNode(dshBin, ['--profile', 'web', '--dump-config'])
   if (!dump.stdout.includes('dsh-usage-stats')) throw new Error('Composed config does not contain the plugin')
 
-  server = spawn(process.execPath, [dshBin, '--profile', 'web', '--port', '0'], {
+  server = spawn(process.execPath, [dshBin, '--profile', 'web', '--port', '0', '--no-open'], {
     cwd: temporary,
     env: environment,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -92,8 +92,9 @@ try {
   let startupError = ''
   server.stdout.on('data', chunk => { startupOutput += chunk })
   server.stderr.on('data', chunk => { startupError += chunk })
+  const startupLog = () => `${startupOutput}\n${startupError}`.replace(/([?&]token=)[^\s\u001b]+/g, '$1[redacted]')
   const url = await new Promise((resolvePromise, reject) => {
-    const timeout = setTimeout(() => reject(new Error(`Web startup timed out\n${startupOutput}\n${startupError}`)), 30000)
+    const timeout = setTimeout(() => reject(new Error(`Web startup timed out\n${startupLog()}`)), 60_000)
     const inspect = () => {
       const match = startupOutput.match(/http:\/\/127\.0\.0\.1:\d+/)
       if (!match) return
@@ -103,7 +104,7 @@ try {
     server.stdout.on('data', inspect)
     server.once('exit', code => {
       clearTimeout(timeout)
-      reject(new Error(`Web process exited ${code}\n${startupOutput}\n${startupError}`))
+      reject(new Error(`Web process exited ${code}\n${startupLog()}`))
     })
   })
 

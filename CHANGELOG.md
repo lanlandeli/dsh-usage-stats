@@ -5,8 +5,20 @@ Versioning while DeepSeek Harness remains in developer preview.
 
 ## [Unreleased]
 
+### Fixed
+
+- Support the DSH 0.2 Web Profile and its updated session history interface (#11).
+- Replay session history to repair missing calls in existing indexes, including sessions whose cached sequence already matches the log (#9).
+- Keep call pagination in sync with the server and usable on narrow windows (#6).
+- Show all provider/model combinations in an expandable list and account for their full usage in the charts (#8).
+- Fixed clipped controls and overlapping text near the Windows title bar.
+- Fixed clipped tooltips and hover ghosting in the daily trend chart.
+
 ### Changed
 
+- Use neutral black and gray surfaces in dark mode.
+- Use a lighter DeepSeek-inspired dashboard. The model donut and daily trend share a categorical palette, and typography follows the Harness font setting.
+- Highlight the summary card, date column, or model segment under the pointer.
 - Refreshed the light-theme demo and both full-page screenshots to show the
   current call-detail interface with anonymous example data.
 - Added a repeatable isolated capture workflow for keeping README media in sync

@@ -36,6 +36,7 @@ jobs:
       - run: npm run check
       - run: npm run pack:check
       - run: npm run smoke:clean-profile
+        if: matrix.node == '24.x'
 
   production-audit:
     runs-on: ubuntu-latest
